@@ -1,7 +1,7 @@
-require("config.lazy")
+-- Keep netrw's directory mappings when Neovim loads its runtime plugins.
+vim.g.loaded_nvim_dir_plugin = 1
 
-vim.opt.runtimepath:prepend(vim.fn.stdpath("config") .. "/cx")
-require("user.cx").setup()
+require("config.lazy")
 
 require("user")
 

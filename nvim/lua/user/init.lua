@@ -3,6 +3,8 @@ for _, m in ipairs({
     "remaps",
     "visual-move",
     "netrw",
+    "netrw-copy",
+    "netrw-jump",
     "x",
     "tab",
     "term",

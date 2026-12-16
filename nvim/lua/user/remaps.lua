@@ -205,7 +205,8 @@ vim.api.nvim_create_autocmd("User", {
 
       local prev = vim.fn.getcwd()
       pcall(vim.cmd, "cd " .. vim.fn.fnameescape(_G.ROOT_CWD or prev))
-      require("harpoon.ui").toggle_quick_menu()
+      local harpoon = require("harpoon")
+      harpoon.ui:toggle_quick_menu(harpoon:list())
       pcall(vim.cmd, "cd " .. vim.fn.fnameescape(prev))
     end, { desc = "Harpoon: quick menu", noremap = true, silent = true })
   end,

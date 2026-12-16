@@ -269,11 +269,10 @@ local function live_grep_args_with_parent()
             return nil
         end
 
-        return vim.tbl_flatten({
-            vim.deepcopy(opts.vimgrep_arguments),
-            prompt_parser.parse(prompt, opts.auto_quoting),
-            opts.search_dirs,
-        })
+        local args = vim.deepcopy(opts.vimgrep_arguments)
+        vim.list_extend(args, prompt_parser.parse(prompt, opts.auto_quoting))
+        vim.list_extend(args, opts.search_dirs or {})
+        return args
     end
 
     opts.entry_maker = grep_entry_maker(opts, cwd)
@@ -392,7 +391,7 @@ end
 
 return {
     'nvim-telescope/telescope.nvim',
-    tag = '0.1.8',
+    tag = 'v0.2.1',
     dependencies = {
         'nvim-lua/plenary.nvim',
         { "nvim-telescope/telescope-live-grep-args.nvim", version = "^1.0.0" },

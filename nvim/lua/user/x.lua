@@ -150,7 +150,7 @@ vim.api.nvim_create_autocmd("FileType", {
                 local keys = vim.api.nvim_replace_termcodes(original_x.rhs, true, false, true)
                 vim.api.nvim_feedkeys(keys, "n", false)
             else
-                vim.fn["netrw#BrowseX"](path or vim.fn.expand("<cfile>"), 0)
+                vim.fn["netrw#BrowseX"](path or vim.fn.expand("<cfile>"))
             end
         end, { buffer = ev.buf, silent = true, desc = "Run or open netrw entry" })
     end,

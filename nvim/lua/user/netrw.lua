@@ -4,6 +4,9 @@ _G.ROOT_CWD = _G.ROOT_CWD or vim.fn.getcwd()
 -- netrw: do NOT auto-change the global cwd while browsing
 vim.g.netrw_keepdir = 1
 
+-- Use native mouse handling; netrw's mouse mappings are broken in Neovim 0.13.
+vim.g.netrw_mousemaps = 0
+
 -- netrw buffer settings (relative numbers, etc.)
 vim.g.netrw_bufsettings = "noma nomod nonu nobl nowrap ro rnu"
 

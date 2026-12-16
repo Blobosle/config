@@ -206,6 +206,13 @@ return {
         end
 
         vim.keymap.set('c', '<CR>', function()
+            -- Restore Enter-to-confirm for netrw files, keeping directories explicit.
+            if vim.bo.filetype == 'netrw' and vim.fn.getcmdtype() == '@'
+                and vim.fn.getcmdline() == ''
+                and vim.fn.getcmdprompt():match('^Confirm deletion of file <') then
+                return 'y<CR>'
+            end
+
             if vim.fn.getcmdtype() ~= '/' then
                 return '<CR>'
             end

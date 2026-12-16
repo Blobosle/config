@@ -1,11 +1,35 @@
 return {
     {
         "ThePrimeagen/harpoon",
-        commit = "ccae1b9",
+        branch = "harpoon2",
+        commit = "87b1a3506211538f460786c23f98ec63ad9af4e5",
         dependencies = { "nvim-lua/plenary.nvim" },
 
         config = function()
             _G.ROOT_CWD = _G.ROOT_CWD or vim.fn.getcwd()
+            local harpoon = require("harpoon")
+            harpoon:setup({
+                settings = {
+                    key = function() return _G.ROOT_CWD end,
+                    save_on_toggle = true,
+                    sync_on_ui_close = true,
+                },
+                default = { get_root_dir = function() return _G.ROOT_CWD end },
+            })
+            require("user.harpoon-migrate")(harpoon, _G.ROOT_CWD)
+            harpoon:extend({
+                UI_CREATE = function(event)
+                    for key, options in pairs({
+                        ["<C-v>"] = { vsplit = true },
+                        ["<C-x>"] = { split = true },
+                        ["<C-t>"] = { tabedit = true },
+                    }) do
+                        vim.keymap.set("n", key, function()
+                            harpoon.ui:select_menu_item(options)
+                        end, { buffer = event.bufnr })
+                    end
+                end,
+            })
 
             local function with_root(fn)
                 local prev = vim.fn.getcwd()
@@ -29,14 +53,14 @@ return {
 
             _G.harpoon_add_from_root = function()
                 local prev = with_root(function()
-                    require("harpoon.mark").add_file()
+                    harpoon:list():add()
                 end)
                 pcall(vim.cmd, "cd " .. vim.fn.fnameescape(prev))
             end
 
             _G.harpoon_nav_from_root = function(i)
                 with_root(function()
-                    require("harpoon.ui").nav_file(i)
+                    harpoon:list():select(i)
                 end)
                 -- important: wait until after buffer switch completes
                 vim.schedule(function()
@@ -46,7 +70,7 @@ return {
 
             _G.harpoon_menu_from_root = function()
                 local prev = with_root(function()
-                    require("harpoon.ui").toggle_quick_menu()
+                    harpoon.ui:toggle_quick_menu(harpoon:list())
                 end)
                 pcall(vim.cmd, "cd " .. vim.fn.fnameescape(prev))
             end
