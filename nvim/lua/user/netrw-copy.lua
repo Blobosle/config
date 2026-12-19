@@ -1,4 +1,4 @@
--- Copy netrw entries as Finder items, paste Finder items into netrw,
+-- Copy netrw entries as Finder items, paste files or images into netrw,
 -- and copy other selections as text.
 local copy_script = [[
 ObjC.import('AppKit');
@@ -21,6 +21,19 @@ function run(argv) {
 local paste_script = [[
 ObjC.import('AppKit');
 
+function clipboardPNG(clipboard) {
+    for (const type of ['public.png', 'public.tiff', 'public.jpeg', 'org.webmproject.webp']) {
+        const data = clipboard.dataForType($(type));
+        if (data.isNil()) continue;
+        const bitmap = $.NSBitmapImageRep.imageRepWithData(data);
+        if (bitmap.isNil()) continue;
+        if (type === 'public.png') return data;
+        const png = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+        if (!png.isNil()) return png;
+    }
+    throw new Error('Clipboard contains no files, folders, or supported images');
+}
+
 function run(argv) {
     const manager = $.NSFileManager.defaultManager;
     const directory = $.NSURL.fileURLWithPath($(argv[0]));
@@ -31,11 +44,22 @@ function run(argv) {
 
     const options = $.NSMutableDictionary.alloc.init;
     options.setObjectForKey($.NSNumber.numberWithBool(true), $.NSPasteboardURLReadingFileURLsOnlyKey);
-    const urls = $.NSPasteboard.generalPasteboard.readObjectsForClassesOptions(
-        $([$.NSURL]), options
-    );
+    const clipboard = $.NSPasteboard.generalPasteboard;
+    const urls = clipboard.readObjectsForClassesOptions($([$.NSURL]), options);
+    // Prefer Finder files even when the clipboard also offers an image preview.
     if (urls.isNil() || Number(urls.count) === 0) {
-        throw new Error('Clipboard contains no files or folders');
+        const png = clipboardPNG(clipboard);
+        for (let i = 0; ; i++) {
+            const name = argv[1] + (i ? '-' + i : '') + '.png';
+            const target = directory.URLByAppendingPathComponent($(name));
+            const error = $();
+            if (png.writeToURLOptionsError(target, $.NSDataWritingWithoutOverwriting, error)) {
+                return JSON.stringify({ copied: 1, failures: [], paths: [ObjC.unwrap(target.path)] });
+            }
+            if (error.code !== $.NSFileWriteFileExistsError) {
+                throw new Error(ObjC.unwrap(error.localizedDescription));
+            }
+        }
     }
 
     const destinationPath = ObjC.unwrap(directory.URLByResolvingSymlinksInPath.path);
@@ -95,7 +119,7 @@ end
 local function undo_paste(redo)
     if vim.bo.filetype ~= "netrw" then return end
     if paste_running then
-        notify("Finder paste is still running", vim.log.levels.WARN)
+        notify("Paste is still running", vim.log.levels.WARN)
         return
     end
     local dir = vim.b.netrw_curdir
@@ -103,7 +127,7 @@ local function undo_paste(redo)
     local history = dir and histories[dir]
     local items = history and history[#history]
     if not items then
-        notify("No Finder paste to " .. (redo and "redo" or "undo") .. " in this directory")
+        notify("No paste to " .. (redo and "redo" or "undo") .. " in this directory")
         return
     end
 
@@ -139,35 +163,36 @@ local function paste_items()
     if vim.bo.filetype ~= "netrw" then return end
     local dir = vim.b.netrw_curdir
     if not dir or dir == "" or dir:match("^%a[%w+.-]*://") then
-        notify("Finder paste requires a local directory", vim.log.levels.WARN)
+        notify("Paste requires a local directory", vim.log.levels.WARN)
         return
     end
     if vim.fn.has("macunix") ~= 1 or vim.fn.executable("osascript") ~= 1 then
-        notify("Finder paste requires macOS and osascript", vim.log.levels.WARN)
+        notify("Paste requires macOS and osascript", vim.log.levels.WARN)
         return
     end
     if paste_running then
-        notify("Finder paste is still running", vim.log.levels.WARN)
+        notify("Paste is still running", vim.log.levels.WARN)
         return
     end
 
     -- Capture the destination before starting; browsing elsewhere must not redirect the copy.
     local win, buf = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
     paste_running = true
-    local started, err = pcall(vim.system, { "osascript", "-l", "JavaScript", "-e", paste_script, dir }, {
+    local command = { "osascript", "-l", "JavaScript", "-e", paste_script, dir, os.date("image-%Y%m%d-%H%M%S") }
+    local started, err = pcall(vim.system, command, {
         text = true,
     }, function(result)
         vim.schedule(function()
             paste_running = false
             refresh_netrw(win, buf, dir)
             if result.code ~= 0 then
-                notify("Finder paste failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
+                notify("Paste failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
                 return
             end
             local decoded, report = pcall(vim.json.decode, result.stdout or "")
             if not decoded or type(report) ~= "table" or type(report.copied) ~= "number"
                 or type(report.failures) ~= "table" or type(report.paths) ~= "table" then
-                notify("Finder paste returned an invalid result", vim.log.levels.ERROR)
+                notify("Paste returned an invalid result", vim.log.levels.ERROR)
                 return
             end
             if #report.paths > 0 then
@@ -188,7 +213,7 @@ local function paste_items()
     end)
     if not started then
         paste_running = false
-        notify("Finder paste failed: " .. tostring(err), vim.log.levels.ERROR)
+        notify("Paste failed: " .. tostring(err), vim.log.levels.ERROR)
     end
 end
 
@@ -367,17 +392,17 @@ local function map_paste(buf)
     vim.keymap.set("n", "<D-v>", paste_items, {
         buffer = buf,
         silent = true,
-        desc = "Paste Finder items into the netrw directory",
+        desc = "Paste files or an image into the netrw directory",
     })
     vim.keymap.set("n", "<D-z>", undo_paste, {
         buffer = buf,
         silent = true,
-        desc = "Undo the last Finder paste in the netrw directory",
+        desc = "Undo the last paste in the netrw directory",
     })
     vim.keymap.set("n", "<D-S-z>", function() undo_paste(true) end, {
         buffer = buf,
         silent = true,
-        desc = "Redo the last Finder paste in the netrw directory",
+        desc = "Redo the last paste in the netrw directory",
     })
 end
 
