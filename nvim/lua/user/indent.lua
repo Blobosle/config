@@ -34,7 +34,8 @@ show_invisible_chars()
 -- Reveal Markdown formatting throughout the document while typing.
 vim.api.nvim_create_autocmd({ "InsertEnter", "InsertLeave" }, {
     callback = function(event)
-        if vim.bo.filetype == "markdown" then
+        -- Keep formatting visible during one-shot Normal commands such as <C-o>gk.
+        if vim.bo.filetype == "markdown" and vim.fn.mode(1) ~= "niI" then
             vim.wo.conceallevel = event.event == "InsertEnter" and 0 or 2
         end
     end,

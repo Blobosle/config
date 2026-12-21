@@ -1,43 +1,9 @@
 -- Split screen remap
-local function save_terminal_views()
-    local views = {}
-
-    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-        if vim.api.nvim_win_is_valid(win) then
-            local buf = vim.api.nvim_win_get_buf(win)
-
-            if vim.bo[buf].buftype == "terminal" then
-                vim.api.nvim_win_call(win, function()
-                    views[#views + 1] = {
-                        win = win,
-                        buf = buf,
-                        view = vim.fn.winsaveview(),
-                    }
-                end)
-            end
-        end
-    end
-
-    return views
-end
-
-local function restore_terminal_views(views)
-    for _, item in ipairs(views) do
-        if vim.api.nvim_win_is_valid(item.win) and vim.api.nvim_win_get_buf(item.win) == item.buf then
-            vim.api.nvim_win_call(item.win, function()
-                pcall(vim.fn.winrestview, item.view)
-            end)
-        end
-    end
-end
-
-local function vsplit_preserving_terminal_views()
+local function open_vertical_split()
     local terminal_dir
     if vim.bo.buftype == "terminal" and _G.terminal_cwd then
         terminal_dir = _G.terminal_cwd(vim.api.nvim_get_current_buf()) or vim.fn.getcwd()
     end
-
-    local views = save_terminal_views()
 
     if terminal_dir then
         local netrw_buf = vim.api.nvim_create_buf(false, true)
@@ -48,16 +14,13 @@ local function vsplit_preserving_terminal_views()
     else
         vim.cmd("vsplit")
     end
-    vim.schedule(function()
-        restore_terminal_views(views)
-    end)
 end
 
-vim.keymap.set('n', 'S', vsplit_preserving_terminal_views, { noremap = true, silent = true })
+vim.keymap.set('n', 'S', open_vertical_split, { noremap = true, silent = true })
 vim.api.nvim_create_autocmd("FileType", {
     pattern = "netrw",
     callback = function(ev)
-        vim.keymap.set('n', 'S', vsplit_preserving_terminal_views, {
+        vim.keymap.set('n', 'S', open_vertical_split, {
             buffer = ev.buf,
             noremap = true,
             silent = true,
