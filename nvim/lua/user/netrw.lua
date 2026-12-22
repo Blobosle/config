@@ -11,6 +11,7 @@ vim.g.netrw_mousemaps = 0
 vim.g.netrw_bufsettings = "noma nomod nonu nobl nowrap ro rnu"
 
 local aug = vim.api.nvim_create_augroup("CwdNetrwGlue", { clear = true })
+local path_ns = vim.api.nvim_create_namespace("netrw-path")
 local comfy_statuscolumn = '%=%s%=%{v:virtnum > 0 ? "" : v:lua.netrw_comfy_label(v:lnum, v:relnum)} '
 local comfy_labels
 
@@ -90,15 +91,6 @@ local function map_netrw_comfy(buf)
     vim.b[buf].comfy_line_numbers_mapped = true
 end
 
-local function first_netrw_entry_line(buf)
-    for lnum, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
-        local trimmed = vim.trim(line)
-        if trimmed ~= "" and not trimmed:match('^"') then
-            return lnum
-        end
-    end
-end
-
 local function win_lcd(dir)
     if not dir or dir == "" then return end
     pcall(vim.cmd, "lcd " .. vim.fn.fnameescape(dir))
@@ -142,7 +134,7 @@ local function netrw_entry_name()
     if not name or name == "" then
         return nil
     end
-    if name:match('^"') then
+    if vim.fn.line(".") < (vim.w.netrw_bannercnt or 1) then
         return nil
     end
 
@@ -190,6 +182,18 @@ local function sync_netrw_dir(buf)
         -- lock the current netrw window to netrw's true current dir
         if vim.api.nvim_get_current_buf() == buf then
             win_lcd(dir)
+
+            -- Keep only the path. netrw_bannercnt points to the first entry.
+            local first = vim.w.netrw_bannercnt
+            if first and first > 2 and vim.fn.getline(1):match('^" =') then
+                vim.cmd("setlocal noreadonly modifiable")
+                vim.api.nvim_buf_set_lines(buf, 0, first - 1, false, { dir })
+                vim.cmd("setlocal nomodified nomodifiable readonly")
+                vim.api.nvim_buf_set_extmark(buf, path_ns, 0, 0, {
+                    id = 1, end_col = #dir, hl_group = "Comment",
+                })
+                vim.w.netrw_bannercnt = 2
+            end
         end
     end
 end
@@ -228,9 +232,14 @@ vim.api.nvim_create_autocmd("FileType", {
         local buf = ev.buf
         local win = vim.fn.bufwinid(buf)
 
+        -- Lock netrw's default name order and sequence. S already opens a split.
+        vim.cmd("lockvar g:netrw_sort_by g:netrw_sort_direction g:netrw_sort_sequence")
+        vim.keymap.set("n", "s", "<Nop>", { buffer = buf })
+        vim.keymap.set("n", "r", "<Nop>", { buffer = buf })
+
         map_netrw_comfy(buf)
         vim.keymap.set({ "n", "x" }, "{", function()
-            local first_entry = first_netrw_entry_line(buf)
+            local first_entry = vim.w.netrw_bannercnt
             if first_entry and vim.fn.line(".") > first_entry then
                 vim.cmd("normal! m'")
                 vim.api.nvim_win_set_cursor(0, { first_entry, 0 })
@@ -240,7 +249,7 @@ vim.api.nvim_create_autocmd("FileType", {
             vim.cmd("normal! {")
         end, { buffer = buf, silent = true })
         vim.keymap.set({ "n", "x" }, "}", function()
-            local first_entry = first_netrw_entry_line(buf)
+            local first_entry = vim.w.netrw_bannercnt
             if first_entry and vim.fn.line(".") < first_entry then
                 vim.cmd("normal! m'")
                 vim.api.nvim_win_set_cursor(0, { first_entry, 0 })

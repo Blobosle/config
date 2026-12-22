@@ -118,7 +118,7 @@ local handlers = {
 
 local function target_path()
     local name = vim.trim(vim.api.nvim_get_current_line())
-    if name == "" or name:match('^"') then
+    if name == "" or vim.fn.line(".") < (vim.w.netrw_bannercnt or 1) then
         return nil
     end
     local dir = vim.b.netrw_curdir or vim.fn.getcwd()
