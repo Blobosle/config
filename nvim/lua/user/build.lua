@@ -1,468 +1,451 @@
 local M = {}
-
+local api = vim.api
 local store_path = vim.fn.stdpath("data") .. "/user-build-commands.json"
-
-local root_markers = {
-    ".git",
-    "Makefile",
-    "makefile",
-    "package.json",
-    "Cargo.toml",
-    "go.mod",
-    "CMakeLists.txt",
-    "pyproject.toml",
-    "compile_commands.json",
-}
-
-local function path_sep()
-    return package.config:sub(1, 1)
-end
-
-local function is_dir(path)
-    return path and path ~= "" and vim.fn.isdirectory(path) == 1
-end
-
-local function normalize(path)
-    if not path or path == "" then
-        return vim.loop.cwd()
-    end
-    path = vim.fn.expand(path)
-    local resolved = vim.loop.fs_realpath(path)
-    path = resolved or vim.fn.fnamemodify(path, ":p")
-    path = path:gsub(path_sep() .. "$", "")
-    return path
-end
-
-local function starts_with_path(path, root)
-    path = normalize(path)
-    root = normalize(root)
-    return path == root or path:sub(1, #root + 1) == root .. path_sep()
-end
+local errors = api.nvim_create_namespace("user.build")
+local headers = api.nvim_create_namespace("user.build.headers")
+local header_pattern = "^%[(/.*)%]$"
+local views = {}
 
 local function current_dir()
-    local buf = vim.api.nvim_get_current_buf()
-    if vim.bo[buf].buftype == "terminal" then
-        local job_id = vim.b[buf].terminal_job_id
-        if job_id then
-            local pid = vim.fn.jobpid(job_id)
-            if type(pid) == "number" and pid > 0 then
-                local uv = vim.uv or vim.loop
-                local ok, cwd = pcall(uv.fs_realpath, "/proc/" .. pid .. "/cwd")
-                if ok and is_dir(cwd) then
-                    return normalize(cwd)
-                end
-
-                if vim.fn.executable("lsof") == 1 then
-                    ok, cwd = pcall(vim.fn.systemlist, { "lsof", "-a", "-p", tostring(pid), "-d", "cwd", "-Fn" })
-                    if ok and vim.v.shell_error == 0 then
-                        for _, line in ipairs(cwd) do
-                            local dir = line:match("^n(.+)$")
-                            if is_dir(dir) then
-                                return normalize(dir)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
-        local name = vim.api.nvim_buf_get_name(buf)
-        local launch_dir = name:match("^term://(.-)//%d+:")
-        if is_dir(launch_dir) then
-            return normalize(launch_dir)
+    local dir
+    if vim.bo.buftype == "terminal" and _G.terminal_cwd then
+        dir = _G.terminal_cwd(api.nvim_get_current_buf())
+    elseif vim.bo.filetype == "netrw" then
+        dir = vim.b.netrw_curdir or vim.g.netrw_curdir
+    else
+        local path = api.nvim_buf_get_name(0)
+        if path ~= "" and not path:match("^%w+://") then
+            dir = vim.fn.isdirectory(path) == 1 and path or vim.fs.dirname(path)
         end
     end
-
-    if vim.bo[buf].filetype == "netrw" then
-        local dir = vim.b[buf].netrw_curdir or vim.g.netrw_curdir
-        if type(dir) == "string" and dir ~= "" then
-            return normalize(dir)
-        end
-    end
-
-    local name = vim.api.nvim_buf_get_name(buf)
-    if name ~= "" then
-        local stat = vim.loop.fs_stat(name)
-        if stat and stat.type == "directory" then
-            return normalize(name)
-        end
-        return normalize(vim.fn.fnamemodify(name, ":h"))
-    end
-
-    return normalize(vim.loop.cwd())
+    dir = dir or vim.fn.getcwd()
+    return vim.uv.fs_realpath(dir) or dir
 end
 
-local function guess_root(start)
-    start = normalize(start or current_dir())
-    local root = vim.fs.root(start, root_markers)
-    return normalize(root or start)
+local function contains(root, dir)
+    return root == "/" or dir == root or vim.startswith(dir, root .. "/")
 end
 
 local function read_store()
-    local ok, lines = pcall(vim.fn.readfile, store_path)
-    if not ok or not lines or #lines == 0 then
-        return { projects = {} }
+    local stat, _, code = vim.uv.fs_stat(store_path)
+    if not stat and code == "ENOENT" then
+        return { projects = vim.empty_dict() }
     end
-
-    local ok_decode, decoded = pcall(vim.fn.json_decode, table.concat(lines, "\n"))
-    if not ok_decode or type(decoded) ~= "table" then
-        return { projects = {} }
+    local store = vim.json.decode(table.concat(vim.fn.readfile(store_path), "\n"))
+    assert(type(store) == "table" and type(store.projects) == "table", "Invalid build command store")
+    for root, project in pairs(store.projects) do
+        assert(type(root) == "string" and type(project) == "table" and vim.islist(project.commands),
+            "Invalid build project in " .. store_path)
     end
-
-    decoded.projects = decoded.projects or {}
-    return decoded
+    return store
 end
 
 local function write_store(store)
-    local dir = vim.fn.fnamemodify(store_path, ":h")
-    vim.fn.mkdir(dir, "p")
-    vim.fn.writefile(vim.split(vim.fn.json_encode(store), "\n"), store_path)
-end
-
-local function project_commands(project)
-    project.commands = project.commands or {}
-    return project.commands
-end
-
-local function stored_projects_for_dir(store, dir)
-    local matches = {}
-    for root, project in pairs(store.projects or {}) do
-        if starts_with_path(dir, root) and #(project_commands(project)) > 0 then
-            table.insert(matches, {
-                root = normalize(root),
-                project = project,
-            })
-        end
+    if not next(store.projects) then
+        store.projects = vim.empty_dict()
     end
-    table.sort(matches, function(a, b)
-        return #a.root > #b.root
+    local json = vim.json.encode(store)
+    vim.fn.mkdir(vim.fs.dirname(store_path), "p")
+    local fd, temp = vim.uv.fs_mkstemp(store_path .. ".XXXXXX")
+    assert(fd, temp)
+    vim.uv.fs_close(fd)
+    local ok, err = pcall(function()
+        assert(vim.fn.writefile({ json }, temp) == 0, "Cannot write build commands")
+        assert(vim.uv.fs_rename(temp, store_path))
     end)
-    return matches
-end
-
-local function win_size(lines, min_width)
-    local max_len = min_width or 48
-    for _, line in ipairs(lines) do
-        max_len = math.max(max_len, vim.fn.strdisplaywidth(line))
-    end
-    local width = math.min(math.max(max_len + 4, min_width or 48), math.floor(vim.o.columns * 0.85))
-    local height = math.min(math.max(#lines, 1), math.floor(vim.o.lines * 0.65))
-    return width, height
-end
-
-local function close_win(win)
-    if vim.fn.mode():match("[iR]") then
-        vim.cmd("stopinsert")
-    end
-    if win and vim.api.nvim_win_is_valid(win) then
-        vim.api.nvim_win_close(win, true)
+    if not ok then
+        vim.uv.fs_unlink(temp)
+        error(err, 0)
     end
 end
 
-local function select_float(title, items, render, on_select)
-    if #items == 0 then
-        vim.notify("No build commands found", vim.log.levels.INFO)
+local function run_command(source, root, command)
+    if vim.fn.isdirectory(root) == 0 then
+        vim.notify("Missing build directory: " .. root, vim.log.levels.ERROR)
         return
     end
-
-    local lines = {}
-    for i, item in ipairs(items) do
-        lines[i] = render(item, i)
+    if not api.nvim_buf_is_valid(source.buf) then
+        vim.notify("Original build buffer was closed", vim.log.levels.ERROR)
+        return
     end
-
-    local width, height = win_size(lines, 56)
-    local buf = vim.api.nvim_create_buf(false, true)
-    local win = vim.api.nvim_open_win(buf, true, {
-        relative = "editor",
-        row = math.floor((vim.o.lines - height) / 2),
-        col = math.floor((vim.o.columns - width) / 2),
-        width = width,
-        height = height,
-        border = "rounded",
-        title = " " .. title .. " ",
-        title_pos = "center",
-        style = "minimal",
-    })
-
-    vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    vim.bo[buf].modifiable = false
-    vim.wo[win].cursorline = true
-
-    local function choose()
-        local row = vim.api.nvim_win_get_cursor(win)[1]
-        local item = items[row]
-        close_win(win)
-        if item then
-            on_select(item)
-        end
+    if api.nvim_win_is_valid(source.win) then
+        api.nvim_set_current_win(source.win)
     end
-
-    vim.keymap.set("n", "<CR>", choose, { buffer = buf, silent = true })
-    vim.keymap.set("n", "q", function() close_win(win) end, { buffer = buf, silent = true })
-    vim.keymap.set("n", "<Esc>", function() close_win(win) end, { buffer = buf, silent = true })
-end
-
-local function input_float(title, prompt, default, on_submit)
-    local line = default or ""
-    local width = math.min(math.max(vim.fn.strdisplaywidth(line) + 6, vim.fn.strdisplaywidth(prompt) + 4, 64), math.floor(vim.o.columns * 0.85))
-    local buf = vim.api.nvim_create_buf(false, true)
-    local win = vim.api.nvim_open_win(buf, true, {
-        relative = "editor",
-        row = math.floor((vim.o.lines - 2) / 2),
-        col = math.floor((vim.o.columns - width) / 2),
-        width = width,
-        height = 2,
-        border = "rounded",
-        title = " " .. title .. " ",
-        title_pos = "center",
-        style = "minimal",
-    })
-
-    vim.bo[buf].buftype = "nofile"
-    vim.bo[buf].bufhidden = "wipe"
-    vim.bo[buf].swapfile = false
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { prompt, line })
-    vim.api.nvim_buf_add_highlight(buf, -1, "Comment", 0, 0, -1)
-    vim.wo[win].virtualedit = "onemore"
-
-    local function place_cursor()
-        if vim.api.nvim_win_is_valid(win) then
-            vim.api.nvim_win_set_cursor(win, { 2, #line + 1 })
-        end
-    end
-
-    place_cursor()
-
-    local function submit()
-        local value = vim.trim(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] or "")
-        close_win(win)
-        if value ~= "" then
-            on_submit(value)
-        end
-    end
-
-    vim.keymap.set("i", "<CR>", submit, { buffer = buf, silent = true })
-    vim.keymap.set("n", "<CR>", submit, { buffer = buf, silent = true })
-    vim.keymap.set({ "i", "n" }, "<Esc>", function() close_win(win) end, { buffer = buf, silent = true })
-    vim.schedule(function()
-        if vim.api.nvim_win_is_valid(win) then
-            vim.cmd("startinsert")
-            place_cursor()
-        end
+    local expanded = api.nvim_buf_call(source.buf, function()
+        return vim.fn.expandcmd(command)
     end)
-end
-
-local function suggested_command(root)
-    if vim.fn.filereadable(root .. "/Makefile") == 1 or vim.fn.filereadable(root .. "/makefile") == 1 then
-        return "make"
-    end
-    if vim.fn.filereadable(root .. "/Cargo.toml") == 1 then
-        return "cargo build"
-    end
-    if vim.fn.filereadable(root .. "/go.mod") == 1 then
-        return "go build ./..."
-    end
-    if vim.fn.filereadable(root .. "/package.json") == 1 then
-        return "npm run dev"
-    end
-    if vim.fn.filereadable(root .. "/CMakeLists.txt") == 1 then
-        return "cmake --build build"
-    end
-    return vim.o.makeprg ~= "" and vim.o.makeprg or ""
-end
-
-local function add_command_flow(default_root, on_added)
-    input_float("Project Root", "Edit project root", default_root, function(root)
-        root = normalize(root)
-        input_float("Add Build Command", "Project: " .. root, suggested_command(root), function(command)
-            local store = read_store()
-            store.projects[root] = store.projects[root] or { commands = {} }
-            local commands = project_commands(store.projects[root])
-            for _, existing in ipairs(commands) do
-                if existing == command then
-                    vim.notify("Build command already exists for this project", vim.log.levels.INFO)
-                    return
-                end
-            end
-            table.insert(commands, command)
-            write_store(store)
-            if on_added then
-                on_added(root, command)
-            else
-                vim.notify("Added build command for " .. root, vim.log.levels.INFO)
-            end
-        end)
-    end)
-end
-
-local function run_command(root, command)
-    root = normalize(root)
-    local expanded_command = vim.fn.expandcmd(command)
-    local buf = vim.api.nvim_get_current_buf()
-
-    if vim.bo[buf].buftype == "terminal" then
-        local job_id = vim.b[buf].terminal_job_id
-        if not job_id then
-            vim.notify("Current terminal has no job to send the build command to", vim.log.levels.ERROR)
+    if vim.bo[source.buf].buftype == "terminal" then
+        local job = vim.b[source.buf].terminal_job_id
+        if not job or vim.fn.jobwait({ job }, 0)[1] ~= -1 then
+            vim.notify("Build terminal has exited", vim.log.levels.ERROR)
             return
         end
-
-        local clear_line = vim.api.nvim_replace_termcodes("<C-e><C-u>", true, false, true)
-        vim.b[buf].terminal_last_command = expanded_command
-        vim.api.nvim_chan_send(job_id, clear_line .. ("cd %s && %s\n"):format(vim.fn.shellescape(root), expanded_command))
-        vim.cmd("startinsert")
+        local clear = api.nvim_replace_termcodes("<C-e><C-u>", true, false, true)
+        vim.b[source.buf].terminal_last_command = expanded
+        api.nvim_chan_send(job, clear .. ("cd %s && %s\n"):format(vim.fn.shellescape(root), expanded))
+        if api.nvim_get_current_buf() == source.buf then
+            vim.cmd.startinsert()
+        end
         return
     end
+    local buf = require("user.x").open_terminal(root)
+    vim.b[buf].terminal_last_command = expanded
+    api.nvim_chan_send(vim.b[buf].terminal_job_id, expanded .. "\n")
+end
 
-    local original_win = vim.api.nvim_get_current_win()
-    local original_dir = vim.fn.getcwd()
-
-    vim.cmd("lcd " .. vim.fn.fnameescape(root))
-    vim.cmd("vsplit")
-    vim.cmd("term")
-
-    local new_win = vim.api.nvim_get_current_win()
-    buf = vim.api.nvim_get_current_buf()
-    local job_id = vim.b[buf].terminal_job_id
-    vim.b[buf].terminal_last_command = expanded_command
-
-    if vim.api.nvim_win_is_valid(original_win) then
-        vim.api.nvim_set_current_win(original_win)
-        vim.cmd("lcd " .. vim.fn.fnameescape(original_dir))
-        vim.api.nvim_set_current_win(new_win)
-    end
-
-    if job_id then
-        vim.api.nvim_chan_send(job_id, expanded_command .. "\n")
-    end
-
-    vim.api.nvim_create_autocmd("TermClose", {
-        buffer = buf,
+local function open_backdrop(prompt)
+    api.nvim_set_hl(0, "TelescopeBackdrop", { bg = "#000000", default = true })
+    local buf = api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "wipe"
+    local win = api.nvim_open_win(buf, false, {
+        relative = "editor", row = 0, col = 0,
+        width = vim.o.columns, height = vim.o.lines - vim.o.cmdheight,
+        style = "minimal", focusable = false, zindex = 40,
+    })
+    vim.wo[win].fillchars = "eob: "
+    vim.wo[win].winblend = 35
+    vim.wo[win].winhighlight = "Normal:TelescopeBackdrop,EndOfBuffer:TelescopeBackdrop"
+    api.nvim_create_autocmd("BufWipeout", {
+        buffer = prompt,
         once = true,
         callback = function()
-            if vim.api.nvim_win_is_valid(new_win) then
-                vim.api.nvim_set_current_win(new_win)
+            if api.nvim_win_is_valid(win) then
+                api.nvim_win_close(win, true)
             end
         end,
     })
 end
 
-local function with_project_for_run(callback)
-    local store = read_store()
-    local dir = current_dir()
-    local matches = stored_projects_for_dir(store, dir)
+local function pick_command(source, root, commands)
+    local actions = require("telescope.actions")
+    local opts = require("telescope.themes").get_ivy({
+        border = false,
+        previewer = false,
+        layout_config = { height = math.min(#commands + 3, 12) },
+    })
+    require("telescope.pickers").new(opts, {
+        prompt_title = "Build " .. root,
+        finder = require("telescope.finders").new_table({ results = commands }),
+        sorter = require("telescope.config").values.generic_sorter(opts),
+        attach_mappings = function(prompt)
+            open_backdrop(prompt)
+            actions.select_default:replace(function()
+                local entry = require("telescope.actions.state").get_selected_entry()
+                if entry then
+                    actions.close(prompt)
+                    run_command(source, root, entry.value)
+                end
+            end)
+            return true
+        end,
+    }):find()
+end
 
-    if #matches == 0 then
-        add_command_flow(dir, callback)
-        return
-    end
-
-    local function choose_command(match)
-        local commands = project_commands(match.project)
-        if #commands == 1 then
-            callback(match.root, commands[1])
-            return
+local function track_headers(lines, orphans)
+    api.nvim_buf_clear_namespace(0, headers, 0, -1)
+    for row, line in ipairs(lines) do
+        if vim.trim(line):match(header_pattern) then
+            api.nvim_buf_set_extmark(0, headers, row - 1, 0, {
+                end_col = #line, invalidate = true,
+            })
         end
-        select_float("Build Commands", commands, function(command)
-            return command
-        end, function(command)
-            callback(match.root, command)
-        end)
+    end
+    -- A saved block without a header stays editable until the buffer closes.
+    for _, block in ipairs(orphans) do
+        api.nvim_buf_set_extmark(0, headers, block.row - 1, 0, { right_gravity = false })
+    end
+end
+
+local function render(view)
+    local roots = vim.tbl_keys(view.projects)
+    if not view.projects[view.dir] then
+        table.insert(roots, view.dir)
+    end
+    table.sort(roots)
+    local lines, cursor = {}, 1
+    for _, root in ipairs(roots) do
+        if #lines > 0 then
+            table.insert(lines, "")
+        end
+        table.insert(lines, "[" .. root .. "]")
+        if root == view.dir then
+            cursor = #lines + 1
+        end
+        vim.list_extend(lines, view.projects[root] or { "" })
+    end
+    -- Undo must never bring commands from a previous directory back.
+    local undo = vim.bo.undolevels
+    vim.bo.undolevels = -1
+    api.nvim_buf_set_lines(0, 0, -1, false, lines)
+    vim.bo.undolevels = undo
+    api.nvim_win_set_cursor(0, { cursor, 0 })
+    track_headers(lines, {})
+    vim.diagnostic.reset(errors, api.nvim_get_current_buf())
+    vim.bo.modified = false
+end
+
+local function invalid(row, message)
+    -- Leaving an acwrite buffer modified also stops :wq without raising an error.
+    vim.bo.modified = true
+    vim.diagnostic.set(errors, api.nvim_get_current_buf(), {
+        { lnum = row - 1, col = 0, message = message, severity = vim.diagnostic.severity.ERROR },
+    }, { virtual_text = true })
+end
+
+local function parse(lines, previous, selected)
+    local sections, orphans = {}, {}
+    local deleted = {}
+    for _, mark in ipairs(api.nvim_buf_get_extmarks(0, headers, 0, -1, { details = true })) do
+        local row, details = mark[2], mark[4]
+        if not details.end_row or (details.invalid and details.end_row == row) then
+            deleted[row + 1] = true
+        end
+    end
+    local root, orphan, target
+    for row, line in ipairs(lines) do
+        local text = vim.trim(line)
+        local path = text:match(header_pattern)
+        if text == "" then
+            root, orphan = nil, nil
+            if deleted[row] then
+                deleted[row + 1] = true
+            end
+        elseif path then
+            root = vim.uv.fs_realpath(path) or path
+            if sections[root] then
+                return invalid(row, "Duplicate directory " .. root)
+            end
+            sections[root] = { row = row, commands = {} }
+            orphan = nil
+        elseif text == "[" or text:match("^%[[^%s%[]") or text:match("^/.*%]$") then
+            return invalid(row, "Expected [/absolute/path]")
+        elseif root then
+            table.insert(sections[root].commands, text)
+            if row == selected then
+                target = { root = root, command = text }
+            end
+        else
+            if not orphan then
+                orphan = { row = row, commands = {} }
+                table.insert(orphans, orphan)
+            end
+            table.insert(orphan.commands, text)
+        end
     end
 
-    if #matches == 1 then
-        choose_command(matches[1])
-        return
+    -- A paste can replace multiple sections at once, losing individual marks.
+    -- In that case only discard an exact match for a removed section.
+    for _, block in ipairs(orphans) do
+        local removed = deleted[block.row]
+        for old_root, commands in pairs(previous) do
+            if not sections[old_root] and vim.deep_equal(block.commands, commands) then
+                removed = true
+                break
+            end
+        end
+        if not removed or (selected and selected >= block.row and selected < block.row + #block.commands) then
+            return invalid(block.row, "Command has no directory header")
+        end
     end
 
-    select_float("Matching Projects", matches, function(match)
-        return match.root
-    end, choose_command)
+    local projects = {}
+    for dir, section in pairs(sections) do
+        local original = previous[dir]
+        if vim.fn.isdirectory(dir) == 0 and (not original or
+            (#section.commands > 0 and not vim.deep_equal(section.commands, original))) then
+            return invalid(section.row, "Directory does not exist: " .. dir)
+        end
+        if #section.commands > 0 then
+            projects[dir] = section.commands
+        end
+    end
+    return projects, target, orphans
 end
 
-function M.run()
-    with_project_for_run(run_command)
-end
-
-function M.add()
-    local root = guess_root(current_dir())
-    add_command_flow(root)
-end
-
-function M.remove_command()
+local function persist(previous, projects)
     local store = read_store()
-    local matches = stored_projects_for_dir(store, current_dir())
-    if #matches == 0 then
-        vim.notify("No build commands for the current project", vim.log.levels.INFO)
+    local changed = false
+    for root, original in pairs(previous) do
+        local project = store.projects[root]
+        if not project or not vim.deep_equal(project.commands, original) then
+            error("Build commands changed on disk for " .. root .. ". Reopen :Build to reload.", 0)
+        end
+    end
+    for root, commands in pairs(projects) do
+        if store.projects[root] and not previous[root] then
+            error("Build commands already exist for " .. root .. " outside this view", 0)
+        end
+        changed = changed or not vim.deep_equal(previous[root], commands)
+        store.projects[root] = store.projects[root] or {}
+        store.projects[root].commands = commands
+    end
+    if changed then
+        write_store(store)
+    end
+end
+
+local function remove_pending(pending)
+    local store = read_store()
+    local changed = false
+    for root, original in pairs(pending) do
+        local project = store.projects[root]
+        if project and vim.deep_equal(project.commands, original) then
+            store.projects[root] = nil
+            changed = true
+        elseif project then
+            vim.notify("Kept externally changed build commands for " .. root, vim.log.levels.WARN)
+        end
+    end
+    if changed then
+        write_store(store)
+    end
+end
+
+local function save(view, selected)
+    local lines = api.nvim_buf_get_lines(0, 0, -1, false)
+    local previous = vim.tbl_extend("force", view.pending, view.projects)
+    local projects, target, orphans = parse(lines, previous, selected)
+    if not projects then
+        return
+    end
+    local ok, err = pcall(persist, previous, projects)
+    if not ok then
+        return invalid(vim.fn.line("."), tostring(err))
+    end
+    -- Only sections still absent at the last successful save should be deleted.
+    for root in pairs(projects) do
+        previous[root] = nil
+    end
+    view.pending, view.projects = previous, projects
+    track_headers(lines, orphans)
+    vim.diagnostic.reset(errors, api.nvim_get_current_buf())
+    vim.bo.modified = false
+    return target
+end
+
+local function run_line()
+    local view = views[api.nvim_get_current_buf()]
+    local row = api.nvim_win_get_cursor(0)[1]
+    local text = vim.trim(api.nvim_get_current_line())
+    if text == "" then
+        return
+    end
+    if text:match(header_pattern) then
+        if vim.fn.getline(row + 1) ~= "" or row == api.nvim_buf_line_count(0) then
+            api.nvim_buf_set_lines(0, row, row, false, { "" })
+        end
+        api.nvim_win_set_cursor(0, { row + 1, 0 })
+        vim.cmd.startinsert()
         return
     end
 
-    local function choose_command(match)
-        select_float("Remove Build Command", project_commands(match.project), function(command)
-            return command
-        end, function(command)
-            local commands = project_commands(match.project)
-            for i, existing in ipairs(commands) do
-                if existing == command then
-                    table.remove(commands, i)
-                    break
+    local target = save(view, row)
+    if target then
+        api.nvim_win_close(0, false)
+        run_command(view.source, target.root, target.command)
+    end
+end
+
+local function new_view()
+    local buf = api.nvim_create_buf(false, true)
+    local view = { pending = {} }
+    views[buf] = view
+    vim.bo[buf].buftype = "acwrite"
+    vim.bo[buf].bufhidden = "wipe"
+    api.nvim_buf_set_name(buf, "build://commands/" .. buf)
+    api.nvim_create_autocmd("BufWriteCmd", {
+        buffer = buf,
+        callback = function() save(view) end,
+    })
+    api.nvim_create_autocmd("BufUnload", {
+        buffer = buf,
+        once = true,
+        callback = function()
+            views[buf] = nil
+            if next(view.pending) then
+                local ok, err = pcall(remove_pending, view.pending)
+                if not ok then
+                    vim.notify("Could not remove build entries: " .. tostring(err), vim.log.levels.WARN)
                 end
             end
-            if #commands == 0 then
-                store.projects[match.root] = nil
-            end
-            write_store(store)
-            vim.notify("Removed build command", vim.log.levels.INFO)
-        end)
-    end
-
-    if #matches == 1 then
-        choose_command(matches[1])
-        return
-    end
-
-    select_float("Matching Projects", matches, function(match)
-        return match.root
-    end, choose_command)
+        end,
+    })
+    api.nvim_create_autocmd({ "TextChanged", "TextChangedI" }, {
+        buffer = buf,
+        callback = function() vim.diagnostic.reset(errors, buf) end,
+    })
+    vim.keymap.set("n", "<CR>", run_line, { buffer = buf, desc = "Save and run build command" })
+    vim.keymap.set("n", ",", run_line, { buffer = buf, desc = "Save and run build command" })
+    api.nvim_open_win(buf, true, {
+        split = "below",
+        win = -1,
+        height = math.max(1, math.floor(vim.o.lines * 0.4)),
+    })
+    vim.bo.filetype = "build"
+    vim.wo.cursorline = true
+    vim.wo.wrap = false
+    vim.cmd([[syntax match BuildDirectory /^\s*\[\/.*\]\s*$/]])
+    vim.cmd("highlight default link BuildDirectory Directory")
+    return view
 end
 
-function M.remove_project()
-    local store = read_store()
-    local projects = {}
-    for root, project in pairs(store.projects or {}) do
-        if #(project_commands(project)) > 0 then
-            table.insert(projects, normalize(root))
-        end
-    end
-    table.sort(projects)
-
-    select_float("Remove Project Commands", projects, function(root)
-        return root
-    end, function(root)
-        store.projects[root] = nil
-        write_store(store)
-        vim.notify("Removed all build commands for " .. root, vim.log.levels.INFO)
-    end)
+local function source_buffer()
+    return { buf = api.nvim_get_current_buf(), win = api.nvim_get_current_win() }
 end
 
 function M.menu()
-    local actions = {
-        { label = "Run build command", run = M.run },
-        { label = "Add command for current project", run = M.add },
-        { label = "Remove command from current project", run = M.remove_command },
-        { label = "Remove all commands for any project", run = M.remove_project },
-    }
+    local source = source_buffer()
+    local view = views[source.buf]
+    local dir = view and view.dir or current_dir()
+    for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+        local buf = api.nvim_win_get_buf(win)
+        if views[buf] then
+            view = views[buf]
+            api.nvim_set_current_win(win)
+            if vim.bo[buf].modified then
+                return
+            end
+            if source.buf == buf then
+                source = view.source
+            end
+            break
+        end
+    end
 
-    select_float("Build Menu", actions, function(action)
-        return action.label
-    end, function(action)
-        action.run()
-    end)
+    local projects = {}
+    for root, project in pairs(read_store().projects) do
+        if (not view or not view.pending[root]) and (contains(root, dir) or contains(dir, root)) then
+            projects[root] = project.commands
+        end
+    end
+    view = view or new_view()
+    view.source, view.dir, view.projects = source, dir, projects
+    render(view)
 end
 
-vim.api.nvim_create_user_command("Build", M.menu, {})
+function M.run()
+    local dir = current_dir()
+    local store = read_store()
+    while dir do
+        local project = store.projects[dir]
+        if project and #project.commands > 0 then
+            if #project.commands == 1 then
+                run_command(source_buffer(), dir, project.commands[1])
+            else
+                pick_command(source_buffer(), dir, project.commands)
+            end
+            return
+        end
+        local parent = vim.fs.dirname(dir)
+        if parent == dir then
+            break
+        end
+        dir = parent
+    end
+    M.menu()
+end
 
-vim.keymap.set("n", ",", M.run, { noremap = true, silent = true })
+api.nvim_create_user_command("Build", M.menu, {})
+vim.keymap.set("n", ",", M.run, { silent = true, desc = "Run nearest build command" })
 
 return M
