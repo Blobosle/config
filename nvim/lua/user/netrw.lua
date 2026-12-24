@@ -130,11 +130,24 @@ local function rename_path(from, to)
 end
 
 local function netrw_entry_name()
-    local name = vim.trim(vim.api.nvim_get_current_line())
-    if not name or name == "" then
+    local row = vim.fn.line(".")
+    if row < (vim.w.netrw_bannercnt or 1) then
         return nil
     end
-    if vim.fn.line(".") < (vim.w.netrw_bannercnt or 1) then
+
+    local line = vim.api.nvim_get_current_line()
+    local width = vim.w.netrw_liststyle == 2 and vim.b.netrw_cpf
+    if width and width > 0 then
+        -- Wide listings use screen columns, while Lua slices use byte offsets.
+        local start = math.floor((vim.fn.virtcol(".") - 1) / width) * width + 1
+        local first = vim.fn.virtcol2col(0, row, start)
+        local last = start + width < vim.fn.virtcol("$")
+            and vim.fn.virtcol2col(0, row, start + width) - 1 or #line
+        line = line:sub(first, last)
+    end
+
+    local name = vim.trim(line)
+    if name == "" or name == "./" or name == "../" then
         return nil
     end
 

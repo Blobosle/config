@@ -5,7 +5,6 @@ local api = vim.api
 vim.api.nvim_create_user_command("Q", "detach", {})
 
 local session_dir = vim.fn.stdpath("state") .. "/nmux/sessions"
-local current_socket = vim.v.servername
 local current_pid = vim.fn.getpid()
 local registry_path = session_dir .. "/" .. current_pid .. ".json"
 
@@ -50,22 +49,24 @@ local function has_tui()
 end
 
 local function write_registry()
-    if current_socket == "" or not (session.ever_had_tui or session.reattached) then
-        return
+    if vim.v.servername == "" or not (session.ever_had_tui or session.reattached) then
+        return false
     end
 
     local ok, err = pcall(function()
         vim.fn.mkdir(session_dir, "p")
-        vim.fn.writefile({ vim.json.encode({
-            socket = current_socket,
+        return vim.fn.writefile({ vim.json.encode({
+            socket = vim.v.servername,
             pid = current_pid,
             started_at = session.started_at,
         }) }, registry_path)
     end)
 
-    if not ok then
+    if not ok or err ~= 0 then
         notify("Could not register this session: " .. tostring(err), vim.log.levels.WARN)
+        return false
     end
+    return true
 end
 
 local function remove_registry(path)
@@ -271,7 +272,7 @@ local function active_buffer_snapshot()
     end
 
     return {
-        socket = current_socket,
+        socket = vim.v.servername,
         pid = current_pid,
         started_at = session.started_at,
         cwd = vim.fn.getcwd(),
@@ -301,17 +302,23 @@ function M.snapshot()
     return active_buffer_snapshot()
 end
 
+local function keep_session()
+    if vim.v.servername == "" then
+        vim.fn.serverstart()
+    end
+    session.reattached = true
+    vim.g.nmux_reattached = true
+    return write_registry()
+end
+
 function M.adopt(handoff_file)
     if type(handoff_file) ~= "string" or handoff_file == "" then
         return false
     end
 
-    session.reattached = true
     session.handoff_file = handoff_file
-    vim.g.nmux_reattached = true
     vim.g.nmux_handoff_file = handoff_file
-    write_registry()
-    return true
+    return keep_session()
 end
 
 local function read_registry(path)
@@ -376,7 +383,7 @@ local function discover_sessions()
 
     local items = {}
     for socket, path in pairs(candidates) do
-        if socket ~= current_socket then
+        if socket ~= vim.v.servername then
             local ok, snapshot = rpc_lua(socket, [[return require("user.nmux").snapshot()]], {})
             if ok and type(snapshot) == "table" and snapshot.discoverable then
                 snapshot.registry_path = path or nil
@@ -789,7 +796,7 @@ end
 
 local function perform_switch(target, disposition)
     local handoff_file = current_handoff_file()
-    if type(handoff_file) ~= "string" or handoff_file == "" then
+    if target and (type(handoff_file) ~= "string" or handoff_file == "") then
         notify("This Neovim was not started through the nmux-aware nvim() shell wrapper", vim.log.levels.ERROR)
         return
     end
@@ -800,6 +807,12 @@ local function perform_switch(target, disposition)
             notify("Switch cancelled; save or discard modified buffers first: " .. table.concat(dirty, ", "), vim.log.levels.WARN)
             return
         end
+    end
+
+    if not target then
+        vim.env.NMUX_HANDOFF_FILE = handoff_file
+        vim.cmd("restart! edit ~/")
+        return
     end
 
     local alive, snapshot = rpc_lua(target.socket, [[return require("user.nmux").snapshot()]], {})
@@ -826,9 +839,10 @@ local function perform_switch(target, disposition)
     end
 
     if disposition == "keep" then
-        session.reattached = true
-        vim.g.nmux_reattached = true
-        write_registry()
+        if not keep_session() then
+            clear_handoff(handoff_file)
+            return
+        end
         pcall(api.nvim__redraw, { flush = true })
 
         local detached, detach_err = pcall(vim.cmd, "detach")
@@ -845,6 +859,31 @@ local function perform_switch(target, disposition)
         notify("Could not quit this session: " .. tostring(quit_err), vim.log.levels.ERROR)
     end
 end
+
+api.nvim_create_user_command("Qq", function()
+    perform_switch(discover_sessions()[1], "quit")
+end, { desc = "Quit and return to the most recent session or home" })
+
+api.nvim_create_user_command("QQ", function()
+    if not keep_session() then
+        return
+    end
+
+    local home = vim.fn.expand("~")
+    local job = vim.fn.jobstart({ vim.v.progpath, "--embed", "--cmd", "unlet! $NVIM", home }, {
+        cwd = home,
+        detach = true,
+        rpc = true,
+        env = { NMUX_HANDOFF_FILE = current_handoff_file() },
+    })
+    -- Keep the new server alive after closing RPC and the old one after switching UIs.
+    local socket = vim.rpcrequest(job, "nvim_get_vvar", "servername")
+    vim.rpcrequest(job, "nvim_chan_set", 0, { detach = true })
+    vim.fn.chanclose(job)
+    -- With cmdheight=0, the detach message leaves the hidden UI waiting for Enter.
+    vim.cmd("silent detach!")
+    vim.cmd.connect(socket)
+end, { desc = "Keep this session running and open home" })
 
 local function confirm_disposition(target)
     local pickers = require("telescope.pickers")
