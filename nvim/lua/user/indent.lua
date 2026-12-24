@@ -16,7 +16,7 @@ for _, range in ipairs(invisible_ranges) do
     local last = range[2] and string.format("-\\U%08x", range[2]) or ""
     invisible_chars[#invisible_chars + 1] = first .. last
 end
-local invisible_pattern = "\\%u0000\\|[" .. table.concat(invisible_chars) .. "]"
+local invisible_pattern = "\\C\\%u0000\\|[" .. table.concat(invisible_chars) .. "]"
 
 local function show_invisible_chars()
     vim.wo.conceallevel = 2

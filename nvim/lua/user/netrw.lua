@@ -11,6 +11,7 @@ vim.g.netrw_mousemaps = 0
 vim.g.netrw_bufsettings = "noma nomod nonu nobl nowrap ro rnu"
 
 local aug = vim.api.nvim_create_augroup("CwdNetrwGlue", { clear = true })
+local sync_events = { "CursorMoved", "CursorHold", "BufEnter" }
 local path_ns = vim.api.nvim_create_namespace("netrw-path")
 local comfy_statuscolumn = '%=%s%=%{v:virtnum > 0 ? "" : v:lua.netrw_comfy_label(v:lnum, v:relnum)} '
 local comfy_labels
@@ -284,8 +285,9 @@ vim.api.nvim_create_autocmd("FileType", {
             apply_netrw_comfy(vim.fn.bufwinid(buf), buf)
         end, 10)
 
-        -- keep syncing while inside netrw (so entering dirs updates immediately)
-        vim.api.nvim_create_autocmd({ "CursorMoved", "CursorHold", "BufEnter" }, {
+        -- netrw can fire FileType repeatedly for the same buffer.
+        vim.api.nvim_clear_autocmds({ group = aug, buffer = buf, event = sync_events })
+        vim.api.nvim_create_autocmd(sync_events, {
             group = aug,
             buffer = buf,
             callback = function()
